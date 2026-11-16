@@ -3,8 +3,16 @@
  *
  * ## 它是什么
  *
- * 主导航里的一行 + 中央主面板的一整页：开关手机接入服务、看配对码与连接串、
- * 扫码、看谁连着、断开或换码。所有数据来自 host 侧的 `/api/remote-link`。
+ * 主导航里的一行 + 中央主面板的一整页：一条连接总览（手机 → 两条通道 → 这台
+ * 电脑）、局域网与公网两张入口卡（各带二维码）、谁连着、配对码、接入日志。
+ *
+ * ## 两条通道的定位
+ *
+ * - **局域网**：同一个 WiFi 下最快，地址就是本机内网 IP，不经过任何第三方。
+ * - **公网**：跨网络（4G / 别的 WiFi）时用，由 host 侧托管的 cloudflared
+ *   quick tunnel 提供 HTTPS 入口。域名每次重启都变，面板上直说。
+ *
+ * 两者共用同一个接入服务与同一个配对码，区别只在「手机从哪个入口进来」。
  *
  * ## 槽位契约（两处必须成对）
  *
@@ -34,50 +42,29 @@ const SIDEBAR_ORDER = 900
 
 // ── 小工具 ────────────────────────────────────────────────────────────────
 
-const div = (cls, ...kids) => h('div', { className: cls }, ...kids)
-const span = (cls, ...kids) => h('span', { className: cls }, ...kids)
+/**
+ * 建元素的小工具。
+ *
+ * 第二个参数可以是 props（`div('x', { style }, child)`），也可以直接是子节点。
+ * React 元素本身也是对象，用 `$$typeof` 把它们区分开 —— 否则 `div('x', <Child/>)`
+ * 会被当成 props 展开。
+ */
+function el(tag, cls, args) {
+  let kids = args
+  let props = { className: cls }
+  const first = kids[0]
+  if (kids.length > 0 && first && typeof first === 'object' && !Array.isArray(first) && first.$$typeof === undefined) {
+    props = { className: cls, ...first }
+    kids = kids.slice(1)
+  }
+  return h(tag, props, ...kids)
+}
+
+const div = (cls, ...kids) => el('div', cls, kids)
+const span = (cls, ...kids) => el('span', cls, kids)
 
 function btn(cls, props, ...kids) {
   return h('button', { type: 'button', className: cls, ...props }, ...kids)
-}
-
-/**
- * 一条外网通道。
- *
- * 「装了但没登录」和「没装」必须分开显示：前者用户去点一下登录就好，
- * 后者要先去下载。合成一句「不可用」的话，人不知道下一步该干嘛 ——
- * 这个面板踩过一次同样的坑（上游不可达 vs 没启动，现在还在拆）。
- */
-function tunnelRow(t, onCopy) {
-  const badge = t.ready ? '可用' : t.installed ? '未就绪' : '未安装'
-  const badgeCls = t.ready ? 'is-ok' : t.installed ? 'is-warn' : 'is-off'
-  return h(
-    'div',
-    { className: 'dshrl-tun', key: t.kind },
-    h(
-      'div',
-      { className: 'dshrl-tun-head' },
-      span('dshrl-tun-name', t.label),
-      span(`dshrl-badge ${badgeCls}`, badge),
-    ),
-    t.url
-      ? h(
-          'div',
-          { className: 'dshrl-link' },
-          span('dshrl-link-text', t.url),
-          btn('dshrl-btn dshrl-btn-sm', { onClick: () => onCopy(t.url) }, '复制'),
-        )
-      : null,
-    t.command
-      ? h(
-          'div',
-          { className: 'dshrl-link' },
-          span('dshrl-link-text', t.command),
-          btn('dshrl-btn dshrl-btn-sm', { onClick: () => onCopy(t.command) }, '复制'),
-        )
-      : null,
-    h('div', { className: 'dshrl-sub' }, t.hint),
-  )
 }
 
 /** 「3 分钟前」这种相对时间。 */
@@ -91,13 +78,23 @@ function ago(ts) {
   return `${Math.floor(diff / 86_400_000)} 天前`
 }
 
-/** 时钟：`20:41`。 */
+/** 时钟：`20:41:07`。 */
 function clock(ts) {
   try {
-    return new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false })
   } catch {
     return '--:--'
   }
+}
+
+/** 持续时长：`3 分 12 秒` / `1 小时 4 分`。 */
+function duration(ms) {
+  if (!ms || ms < 0) return '—'
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s} 秒`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m} 分${s % 60 ? ` ${s % 60} 秒` : ''}`
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
 }
 
 /** 把 UA 压成一句人话：`iPhone · Safari`。 */
@@ -128,10 +125,25 @@ function shortUA(ua) {
   return browser ? `${device} · ${browser}` : device
 }
 
+/** 手机还是电脑 —— 决定设备行的小图标。 */
+function isMobileUA(ua) {
+  return /iPhone|iPad|Android|Mobile|HarmonyOS/i.test(ua || '')
+}
+
 /** 配对码分组显示，好念：`a1b2 c3d4`。 */
 function groupCode(code) {
   if (!code) return ''
   return code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code
+}
+
+/** 地址只显示主机部分，去掉协议和路径 —— 拓扑里放不下整条。 */
+function hostOf(url) {
+  if (!url) return ''
+  try {
+    return new URL(url).host
+  } catch {
+    return String(url).replace(/^https?:\/\//, '').split('/')[0]
+  }
 }
 
 /** 复制到剪贴板：clipboard API 优先，不可用时退回 execCommand。 */
@@ -163,15 +175,7 @@ export function RemoteLinkIcon({ size = 16 } = {}) {
   return h(
     'svg',
     { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
-    h('rect', {
-      x: 1.2,
-      y: 2.4,
-      width: 10.4,
-      height: 7.4,
-      rx: 1.4,
-      stroke: 'currentColor',
-      strokeWidth: 1.25,
-    }),
+    h('rect', { x: 1.2, y: 2.4, width: 10.4, height: 7.4, rx: 1.4, stroke: 'currentColor', strokeWidth: 1.25 }),
     h('path', { d: 'M4.4 12.2h4.2', stroke: 'currentColor', strokeWidth: 1.25, strokeLinecap: 'round' }),
     h('rect', {
       x: 10.4,
@@ -187,13 +191,48 @@ export function RemoteLinkIcon({ size = 16 } = {}) {
   )
 }
 
-// ── 卡片 ──────────────────────────────────────────────────────────────────
+/** 拓扑里的手机。 */
+function PhoneIcon({ size = 22 }) {
+  return h(
+    'svg',
+    { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
+    h('rect', { x: 6.5, y: 2.5, width: 11, height: 19, rx: 2.6, stroke: 'currentColor', strokeWidth: 1.6 }),
+    h('path', { d: 'M10.5 18.6h3', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' }),
+  )
+}
 
-function Card({ title, hint, children }) {
+/** 拓扑里的电脑。 */
+function PcIcon({ size = 22 }) {
+  return h(
+    'svg',
+    { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': 'true' },
+    h('rect', { x: 2.6, y: 4.2, width: 18.8, height: 11.6, rx: 2, stroke: 'currentColor', strokeWidth: 1.6 }),
+    h('path', { d: 'M8.6 20.2h6.8M12 15.8v4.4', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' }),
+  )
+}
+
+/** 小盾牌：配对门禁的示意。 */
+function ShieldIcon({ size = 13 }) {
+  return h(
+    'svg',
+    { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true' },
+    h('path', {
+      d: 'M8 1.8 13 3.6v4.1c0 3-2.1 5.4-5 6.5-2.9-1.1-5-3.5-5-6.5V3.6L8 1.8Z',
+      stroke: 'currentColor',
+      strokeWidth: 1.2,
+      strokeLinejoin: 'round',
+    }),
+    h('path', { d: 'M5.9 8.1 7.5 9.7l2.9-3', stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+  )
+}
+
+// ── 组件 ──────────────────────────────────────────────────────────────────
+
+function Card({ title, hint, hero }, ...children) {
   return div(
-    'dshrl-card',
-    div('dshrl-card-head', span('dshrl-card-title', title), hint ? span('dshrl-card-hint', hint) : null),
-    children,
+    `dshrl-card ${hero ? 'is-hero' : ''}`,
+    title ? div('dshrl-card-head', span('dshrl-card-title', title), hint ? span('dshrl-card-hint', hint) : null) : null,
+    ...children,
   )
 }
 
@@ -203,6 +242,10 @@ function Row({ label, children, valueClass }) {
     span('dshrl-row-label', label),
     h('span', { className: `dshrl-row-value ${valueClass || ''}` }, children),
   )
+}
+
+function Stat({ label, value, mono }) {
+  return div('dshrl-stat', div('dshrl-stat-label', label), div(`dshrl-stat-value ${mono ? 'is-mono' : ''}`, value))
 }
 
 function Toggle({ on, onChange, disabled }) {
@@ -216,6 +259,73 @@ function Toggle({ on, onChange, disabled }) {
   })
 }
 
+/** 一行链接：等宽小字 + 复制。 */
+function LinkBar({ text, onCopy, placeholder }) {
+  return div(
+    'dshrl-link',
+    span('dshrl-link-text', text || placeholder || '待生成'),
+    text ? btn('dshrl-btn dshrl-btn-sm', { onClick: () => onCopy(text), title: '复制连接串' }, '复制') : null,
+  )
+}
+
+/** 二维码；没有链接时显示虚线占位，保持两张卡高度接近。 */
+function QrBox({ qr, placeholder }) {
+  if (!qr) return div('dshrl-qr-ph', placeholder || '待生成')
+  return div(
+    'dshrl-qr',
+    h(
+      'svg',
+      {
+        viewBox: `0 0 ${qr.n} ${qr.n}`,
+        shapeRendering: 'crispEdges',
+        role: 'img',
+        'aria-label': '配对二维码',
+      },
+      h('rect', { width: qr.n, height: qr.n, fill: '#fff' }),
+      h('path', { d: qr.d, fill: '#000' }),
+    ),
+  )
+}
+
+/**
+ * 连接拓扑。
+ *
+ * 两条通道各一行：左边标签、中间流动虚线、右边地址。线亮起来 = 这条通道能用。
+ * 手机节点在「有设备在线」时才点亮，避免「服务开着但没人连」也显示成绿的。
+ */
+function Topo({ running, lan, publicNet, liveCount, authority }) {
+  const lanOn = running && Boolean(lan?.link)
+  const pubOn = Boolean(publicNet?.link)
+  const row = (tag, on, isPub, value) =>
+    div(
+      `dshrl-linkrow ${on ? 'is-on' : ''} ${isPub ? 'is-pub' : ''}`,
+      span('dshrl-linkrow-tag', tag),
+      div('dshrl-line'),
+      span(`dshrl-linkrow-val ${on ? 'is-on' : ''}`, value),
+    )
+
+  return div(
+    'dshrl-topo',
+    div(
+      'dshrl-node',
+      div(`dshrl-node-icon ${liveCount > 0 ? 'is-on' : ''}`, h(PhoneIcon)),
+      div('dshrl-node-name', '手机'),
+      div('dshrl-node-sub', liveCount > 0 ? `${liveCount} 台在线` : '未连接'),
+    ),
+    div(
+      'dshrl-links',
+      row('局域网', lanOn, false, lanOn ? `${lan.host || ''}` : '未开启'),
+      row('公网', pubOn, true, pubOn ? hostOf(publicNet.link) : '未开启'),
+    ),
+    div(
+      'dshrl-node',
+      div(`dshrl-node-icon ${running ? 'is-on' : ''}`, h(PcIcon)),
+      div('dshrl-node-name', '这台电脑'),
+      div('dshrl-node-sub', authority || '—'),
+    ),
+  )
+}
+
 // ── 主组件 ────────────────────────────────────────────────────────────────
 
 export function RemoteLinkPanel({ rpcCall }) {
@@ -227,8 +337,11 @@ export function RemoteLinkPanel({ rpcCall }) {
   const [busy, setBusy] = React.useState(null)
   const [toast, setToast] = React.useState(null)
   const [portDraft, setPortDraft] = React.useState('')
-  const [advanced, setAdvanced] = React.useState(false)
   const [tokenDraft, setTokenDraft] = React.useState('')
+  const [publicDraft, setPublicDraft] = React.useState('')
+  const [cfDraft, setCfDraft] = React.useState('')
+  const [manualOpen, setManualOpen] = React.useState(false)
+  const [advanced, setAdvanced] = React.useState(false)
 
   const showToast = React.useCallback((text) => {
     setToast(text)
@@ -293,19 +406,48 @@ export function RemoteLinkPanel({ rpcCall }) {
     }
   }
 
+  // ── 派生状态 ────────────────────────────────────────────────────────────
+  // `data === null` 是「还没拿到第一份快照」，和「服务真的停了」必须分开显示：
+  // 否则每次打开面板都会先闪一下「未启动」，看着像掉线了。
+  const loading = data === null
   const running = Boolean(data?.running)
   const upstreamOk = data?.upstream?.ok
   const devices = data?.devices ?? []
   const liveCount = devices.filter((d) => d.live > 0).length
 
-  const link = data?.link || ''
-  const tunnels = data?.tunnels ?? []
-  const qr = React.useMemo(() => (link ? qrPath(link) : ''), [link])
-  const qrCount = React.useMemo(() => (link ? qrSize(link) : 25), [link])
+  const net = data?.net || {}
+  // 旧版 host 没有 net 字段：回落到旧的 link / lan 结构，面板不至于整块空白。
+  const lanNet = net.lan || { link: data?.link || '', host: data?.lan?.[0]?.address || '', addresses: data?.lan || [] }
+  const pub = net.public || { link: '', mode: 'none', state: 'idle', error: '', auto: false }
+  const cf = net.cloudflared || { installed: false, version: '', path: '' }
 
-  const statusText = running ? (upstreamOk === false ? '上游未就绪' : '运行中') : '已停止'
-  const statusClass = running ? (upstreamOk === false ? 'is-err' : 'is-on') : 'is-off'
+  const lanLink = running ? lanNet.link : ''
+  const pubLink = pub.link || ''
+  const tunnelState = pub.state || 'idle'
 
+  const lanQr = React.useMemo(() => (lanLink ? { d: qrPath(lanLink), n: qrSize(lanLink) } : null), [lanLink])
+  const pubQr = React.useMemo(() => (pubLink ? { d: qrPath(pubLink), n: qrSize(pubLink) } : null), [pubLink])
+
+  const statusText = loading ? '读取中' : running ? (upstreamOk === false ? '上游未就绪' : '运行中') : '已停止'
+  const statusClass = loading ? 'is-off' : running ? (upstreamOk === false ? 'is-err' : 'is-on') : 'is-off'
+  const publicPill = loading ? '公网状态读取中' : pubLink ? '公网已开启' : '仅局域网'
+
+  const heroTitle = loading
+    ? '正在读取接入状态…'
+    : running
+      ? pubLink
+        ? '手机可以连进来了'
+        : '局域网已就绪'
+      : '接入服务未启动'
+  const heroDesc = loading
+    ? '正在向本机接入服务查询状态，稍等一下。'
+    : running
+      ? `局域网 ${lanNet.host || '—'}:${data?.port ?? ''}${pubLink ? ` · 公网 ${hostOf(pubLink)}` : ' · 公网未开启'}`
+      : '启动后手机会从下面两个入口之一进来；DSH 本体仍然只监听本机回环。'
+
+  const addresses = lanNet.addresses ?? []
+
+  // ── 渲染 ────────────────────────────────────────────────────────────────
   return div(
     'dshrl-root',
 
@@ -318,10 +460,14 @@ export function RemoteLinkPanel({ rpcCall }) {
         h(
           'p',
           { className: 'dshrl-sub' },
-          '手机连上这台电脑，用 DSH 的全部能力。服务只在这台机器上开一个带配对门的口子，DSH 本体仍然只听回环。',
+          '同一 WiFi 走局域网，跨网络走公网隧道。两条路共用一份配对码，DSH 本体始终只听本机回环。',
         ),
       ),
-      div('dshrl-pill', span(`dshrl-dot ${statusClass}`), statusText),
+      div(
+        'dshrl-head-pills',
+        div('dshrl-pill', span(`dshrl-dot ${statusClass}`), statusText),
+        div(`dshrl-pill ${pubLink ? 'is-accent' : ''}`, span(`dshrl-dot ${pubLink ? 'is-on' : ''}`), publicPill),
+      ),
     ),
 
     // ── 错误横幅 ──
@@ -329,112 +475,309 @@ export function RemoteLinkPanel({ rpcCall }) {
       ? div(
           'dshrl-banner',
           h('span', null, '⚠'),
-          div(null, span(null, error)),
+          div('dshrl-banner-text', error),
           btn('dshrl-btn dshrl-btn-sm dshrl-btn-ghost', { onClick: () => setError(null) }, '知道了'),
         )
       : null,
 
     // ── 上游没起来时的提示 ──
-    data && !upstreamOk && running
-      ? div('dshrl-banner dshrl-banner-warn', h('span', null, '!'), div(null, '上游 DSH webServer 探测不到，手机打开会报 502。请确认 DSH 仍在运行。'))
+    data && running && upstreamOk === false
+      ? div(
+          'dshrl-banner dshrl-banner-warn',
+          h('span', null, '!'),
+          div('dshrl-banner-text', '上游 DSH webServer 探测不到，手机打开会报 502。请确认 DSH 仍在运行。'),
+        )
       : null,
 
-    // ── 主体 ──
+    // ═══ 连接总览 ═══
+    Card(
+      {
+        hero: true,
+        hint: running && pub.startedAt ? `公网已运行 ${duration(Date.now() - pub.startedAt)}` : undefined,
+        title: '连接总览',
+      },
+      div(
+        'dshrl-hero-head',
+        div(
+          'dshrl-hero-text',
+          div('dshrl-hero-title', heroTitle),
+          div('dshrl-hero-desc', heroDesc),
+        ),
+        running
+          ? btn(
+              'dshrl-btn dshrl-btn-danger',
+              { disabled: busy === 'stop', onClick: () => run('stop', {}, '已停止') },
+              busy === 'stop' ? '停止中…' : '停止接入',
+            )
+          : btn(
+              'dshrl-btn dshrl-btn-primary',
+              { disabled: busy === 'start', onClick: () => run('start', {}, '已启动') },
+              busy === 'start' ? '启动中…' : '启动接入',
+            ),
+      ),
+
+      h(Topo, {
+        running,
+        lan: lanNet,
+        publicNet: pub,
+        liveCount,
+        authority: data?.upstream?.authority || '',
+      }),
+
+      div(
+        'dshrl-stats',
+        h(Stat, { label: '对外端口', value: data?.port ?? '—', mono: true }),
+        h(Stat, {
+          label: '上游 DSH',
+          value: upstreamOk ? '可达' : running ? '不可达' : '待启动',
+        }),
+        h(Stat, { label: '在线设备', value: `${liveCount} 台` }),
+        h(Stat, {
+          label: '公网通道',
+          value: pubLink ? (pub.mode === 'manual' ? '固定域名' : '隧道') : '未开启',
+        }),
+      ),
+
+      // 端口 + 自动启动
+      div(
+        'dshrl-hero-foot',
+        div(
+          'dshrl-foot-group',
+          span('dshrl-foot-label', '对外端口'),
+          h('input', {
+            className: 'dshrl-input is-narrow',
+            value: portDraft || String(data?.port ?? ''),
+            inputMode: 'numeric',
+            onChange: (e) => setPortDraft(e.target.value.replace(/[^\d]/g, '')),
+            placeholder: String(data?.port ?? ''),
+            'aria-label': '接入服务端口',
+            title: '对外端口（1024–65535），改完点保存',
+          }),
+          btn(
+            'dshrl-btn dshrl-btn-sm',
+            {
+              disabled: busy === 'setPort' || !portDraft || portDraft === String(data?.port ?? ''),
+              onClick: () => {
+                run('setPort', { port: Number(portDraft) }, '端口已更新')
+                setPortDraft('')
+              },
+            },
+            '保存',
+          ),
+        ),
+        div(
+          'dshrl-foot-group is-right',
+          span('dshrl-foot-label', 'DSH 启动时自动开启'),
+          h(Toggle, {
+            on: Boolean(data?.autoStart),
+            disabled: busy === 'setAutoStart',
+            onChange: (next) => run('setAutoStart', { enabled: next }),
+          }),
+        ),
+      ),
+    ),
+
+    // ═══ 两个入口 ═══
+    div(
+      'dshrl-grid-2',
+
+      // ── 局域网 ──
+      Card(
+        {
+          title: '局域网 · 同一个 WiFi',
+          hint: addresses.length > 1 ? `${addresses.length} 块网卡` : '推荐',
+        },
+        div(
+          'dshrl-entry',
+          h(QrBox, { qr: lanQr, placeholder: running ? '局域网地址生成中' : '启动后显示' }),
+          div(
+            'dshrl-entry-body',
+            div(
+              'dshrl-entry-line',
+              span(`dshrl-entry-state ${lanLink ? 'is-on' : ''}`, span(`dshrl-dot ${lanLink ? 'is-on' : ''}`), lanLink ? '可以扫码了' : running ? '等待配对码' : '未启动'),
+            ),
+            h(LinkBar, { text: lanLink, onCopy, placeholder: '启动接入服务后生成' }),
+            addresses.length > 1
+              ? div(
+                  'dshrl-entry-line',
+                  span('dshrl-entry-state', '出口网卡'),
+                  h(
+                    'select',
+                    {
+                      className: 'dshrl-select',
+                      value: lanNet.host || '',
+                      onChange: (e) => run('setLanHost', { host: e.target.value }),
+                      'aria-label': '选择局域网出口地址',
+                    },
+                    ...addresses.map((a) => h('option', { key: a.address, value: a.address }, `${a.address} · ${a.iface}`)),
+                  ),
+                )
+              : null,
+            div(
+              'dshrl-entry-note',
+              '手机和电脑连同一个 WiFi（或都连同一个热点）。这条路不经过任何第三方，延迟最低；换路由器后地址会变。',
+            ),
+          ),
+        ),
+      ),
+
+      // ── 公网 ──
+      Card(
+        {
+          title: '公网 · 跨网络',
+          hint: pubLink ? hostOf(pubLink) : cf.installed ? 'cloudflared 已就绪' : '需要 cloudflared',
+        },
+        div(
+          'dshrl-entry',
+          h(QrBox, {
+            qr: pubQr,
+            placeholder: tunnelState === 'starting' ? '正在申请域名…' : '未开启公网',
+          }),
+          div(
+            'dshrl-entry-body',
+            div(
+              'dshrl-entry-line',
+              tunnelState === 'starting'
+                ? span('dshrl-entry-state', h('span', { className: 'dshrl-spin' }), '正在申请临时域名')
+                : span(
+                    `dshrl-entry-state ${pubLink ? 'is-on' : ''} ${pub.error ? 'is-err' : ''}`,
+                    span(`dshrl-dot ${pubLink ? 'is-on' : ''}`),
+                    pubLink
+                      ? pub.mode === 'manual'
+                        ? '固定域名已配置'
+                        : '隧道已连接'
+                      : pub.error
+                        ? '隧道没有起来'
+                        : '未开启',
+                  ),
+            ),
+            h(LinkBar, {
+              text: pubLink,
+              onCopy,
+              placeholder: tunnelState === 'starting' ? 'Cloudflare 正在分配地址…' : '开启隧道后生成',
+            }),
+            div(
+              'dshrl-entry-actions',
+              !running
+                ? span('dshrl-entry-note', '先启动接入服务')
+                : tunnelState === 'starting'
+                  ? btn('dshrl-btn dshrl-btn-sm', { onClick: () => run('stopTunnel', {}, '已取消') }, '取消')
+                  : pubLink && pub.mode === 'tunnel'
+                    ? btn(
+                        'dshrl-btn dshrl-btn-sm dshrl-btn-danger',
+                        { disabled: busy === 'stopTunnel', onClick: () => run('stopTunnel', {}, '隧道已关闭') },
+                        '关闭隧道',
+                      )
+                    : btn(
+                        'dshrl-btn dshrl-btn-sm dshrl-btn-primary',
+                        {
+                          disabled: !cf.installed || busy === 'startTunnel',
+                          onClick: () => run('startTunnel'),
+                          title: cf.installed ? '通过 Cloudflare 申请一条临时隧道' : '没找到 cloudflared',
+                        },
+                        busy === 'startTunnel' ? '申请中…' : '开启公网隧道',
+                      ),
+              btn('dshrl-btn dshrl-btn-sm dshrl-btn-ghost', { onClick: () => setManualOpen((v) => !v) }, manualOpen ? '收起' : '用固定域名'),
+            ),
+            pub.error ? div('dshrl-entry-note dshrl-bad', pub.error) : null,
+            manualOpen
+              ? div(
+                  null,
+                  div(
+                    'dshrl-field',
+                    { style: { marginTop: '2px' } },
+                    h('input', {
+                      className: 'dshrl-input',
+                      value: publicDraft,
+                      placeholder: pub.mode === 'manual' ? pub.origin : 'https://dsh.example.com',
+                      onChange: (e) => setPublicDraft(e.target.value),
+                    }),
+                    btn(
+                      'dshrl-btn dshrl-btn-sm',
+                      {
+                        disabled: busy === 'setPublicUrl',
+                        onClick: () => {
+                          run('setPublicUrl', { url: publicDraft }, publicDraft ? '公网地址已保存' : '已清除公网地址')
+                          setPublicDraft('')
+                        },
+                      },
+                      '保存',
+                    ),
+                  ),
+                  div(
+                    'dshrl-entry-note',
+                    { style: { marginTop: '5px' } },
+                    '具名隧道（cloudflared / ngrok / frp）已经指向本机端口的话，把它的 https 域名填这里，照样生成二维码。',
+                  ),
+                )
+              : div(
+                  'dshrl-entry-note',
+                  cf.installed
+                    ? `隧道地址每次重启都会变（临时域名）。cloudflared ${String(cf.version || '').split(/\s+/)[0]}`
+                    : '没找到 cloudflared：装一个就能一键开隧道，或用「固定域名」填自己的地址。',
+                ),
+            div(
+              'dshrl-switch',
+              div(
+                'dshrl-switch-text',
+                div(null, '随接入服务自动开公网'),
+                div('dshrl-switch-desc', '启动接入时顺带申请一条隧道'),
+              ),
+              h(Toggle, {
+                on: Boolean(pub.auto),
+                disabled: busy === 'setAutoTunnel',
+                onChange: (next) => run('setAutoTunnel', { enabled: next }),
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+
+    // ═══ 下半区 ═══
     div(
       'dshrl-grid',
 
-      // ═══ 左列 ═══
+      // ── 左：设备 + 配对码 ──
       div(
         'dshrl-col',
-
-        // 接入服务
-        h(
-          Card,
-          { title: '接入服务' },
-          div(
-            'dshrl-power',
-            div(
-              'dshrl-power-text',
-              div('dshrl-power-title', running ? '手机可以连进来了' : '接入服务未启动'),
-              div(
-                'dshrl-power-desc',
-                running
-                  ? `对外 0.0.0.0:${data.port} → 本机 ${data.upstream?.authority || ''}`
-                  : '启动后手机才能连；带配对码校验，局域网里其他人打不开会话。',
-              ),
-            ),
-            running
-              ? btn('dshrl-btn dshrl-btn-danger', { disabled: busy === 'stop', onClick: () => run('stop', {}, '已停止') }, busy === 'stop' ? '停止中…' : '停止接入')
-              : btn(
-                  'dshrl-btn dshrl-btn-primary',
-                  { disabled: busy === 'start', onClick: () => run('start', {}, '已启动') },
-                  busy === 'start' ? '启动中…' : '启动接入',
-                ),
-          ),
-
-          h(
-            'div',
-            { className: 'dshrl-rows', style: { marginTop: '12px' } },
-            // 端口
-            div(
-              'dshrl-row',
-              span('dshrl-row-label', '端口'),
-              h(
-                'div',
-                { className: 'dshrl-field', style: { marginLeft: 'auto', maxWidth: '190px' } },
-                h('input', {
-                  className: 'dshrl-input',
-                  value: portDraft || String(data?.port ?? ''),
-                  inputMode: 'numeric',
-                  onChange: (e) => setPortDraft(e.target.value.replace(/[^\d]/g, '')),
-                  placeholder: String(data?.port ?? ''),
-                  'aria-label': '接入服务端口',
-                }),
-                btn(
-                  'dshrl-btn dshrl-btn-sm',
-                  {
-                    disabled: busy === 'setPort' || !portDraft || portDraft === String(data?.port ?? ''),
-                    onClick: () => {
-                      run('setPort', { port: Number(portDraft) }, '端口已更新')
-                      setPortDraft('')
-                    },
-                  },
-                  '保存',
+        Card(
+          { title: '已连接设备', hint: devices.length ? `${liveCount} 台活跃 / ${devices.length} 台记录` : '' },
+          devices.length === 0
+            ? div('dshrl-empty', running ? '还没有设备接入。手机打开上面的连接串就会出现在这里。' : '启动接入服务后再看。')
+            : div(
+                'dshrl-devs',
+                ...devices.map((d) =>
+                  div(
+                    `dshrl-dev ${d.live > 0 ? 'is-live' : ''}`,
+                    div('dshrl-dev-avatar', h(isMobileUA(d.ua) ? PhoneIcon : PcIcon, { size: 17 })),
+                    div(
+                      'dshrl-dev-main',
+                      div(
+                        'dshrl-dev-name',
+                        span(null, d.ip),
+                        d.live > 0 ? span('dshrl-badge is-live', `${d.live} 条连接`) : span('dshrl-badge', '空闲'),
+                      ),
+                      div('dshrl-dev-meta', `${shortUA(d.ua)} · 请求 ${d.requests} · 最后活跃 ${ago(d.lastSeen)}`),
+                    ),
+                    btn(
+                      'dshrl-btn dshrl-btn-sm',
+                      {
+                        title: '只断开当前连接；浏览器通常会在几秒内自动重连',
+                        disabled: busy === 'kick',
+                        onClick: () => run('kick', { key: d.key }, '已断开该设备的连接'),
+                      },
+                      '断开',
+                    ),
+                  ),
                 ),
               ),
-            ),
-            // 上游
-            h(
-              Row,
-              { label: '上游', valueClass: upstreamOk ? 'dshrl-ok' : 'dshrl-bad' },
-              `${data?.upstream?.authority || '—'} ${upstreamOk ? '· 可达' : '· 不可达'}`,
-            ),
-            // 在线
-            h(Row, { label: '在线设备' }, `${liveCount} 台活跃 / ${devices.length} 台记录`),
-          ),
-
-          // 自动启动
-          div(
-            'dshrl-switch',
-            div(
-              'dshrl-switch-text',
-              div(null, 'DSH 启动时自动开启'),
-              div('dshrl-switch-desc', '关掉后每次开机都要回来点一次「启动接入」'),
-            ),
-            h(Toggle, {
-              on: Boolean(data?.autoStart),
-              disabled: busy === 'setAutoStart',
-              onChange: (next) => run('setAutoStart', { enabled: next }),
-            }),
-          ),
         ),
 
-        // 配对码
-        h(
-          Card,
+        Card(
           { title: '配对码', hint: running ? '手机凭它换到访问凭证' : '启动后生成' },
           div(
-            'dshrl-code',
+            'dshrl-code-row',
             span(`dshrl-code-big ${running ? '' : 'is-muted'}`, running ? groupCode(data?.code) : '尚未启动'),
             running
               ? btn(
@@ -449,158 +792,41 @@ export function RemoteLinkPanel({ rpcCall }) {
                   '换一个',
                 )
               : null,
+            running
+              ? span(
+                  'dshrl-entry-state',
+                  { style: { marginLeft: 'auto' } },
+                  h(ShieldIcon),
+                  '局域网 + 公网共用',
+                )
+              : null,
           ),
           running
             ? div(
-                'dshrl-link',
-                span('dshrl-link-text', null, link),
-                btn('dshrl-btn dshrl-btn-sm', { onClick: () => onCopy(link) }, '复制'),
-              )
-            : null,
-          running
-            ? h(
-                'p',
-                { className: 'dshrl-sub', style: { marginTop: '10px' } },
+                'dshrl-entry-note',
+                { style: { marginTop: '8px' } },
                 '换码等于吊销所有已配对设备 —— 配对凭证是整站一个，不能只踢一台。',
               )
             : null,
         ),
-
-        // 已连接设备
-        h(
-          Card,
-          { title: '已连接设备', hint: devices.length ? `${devices.length} 台` : '' },
-          devices.length === 0
-            ? div('dshrl-empty', running ? '还没有设备接入。手机上打开连接串就会出现在这里。' : '启动接入服务后再看。')
-            : div(
-                null,
-                ...devices.map((d) =>
-                  h(
-                    'div',
-                    { className: 'dshrl-device', key: d.key },
-                    div(
-                      'dshrl-device-main',
-                      div('dshrl-device-ip', null, d.ip),
-                      div('dshrl-device-meta', null, `${shortUA(d.ua)} · 请求 ${d.requests} · 最后活跃 ${ago(d.lastSeen)}`),
-                    ),
-                    d.live > 0 ? span('dshrl-badge is-live', `${d.live} 条连接`) : span('dshrl-badge', '空闲'),
-                    btn(
-                      'dshrl-btn dshrl-btn-sm',
-                      {
-                        title: '只断开当前连接；浏览器通常会在几秒内自动重连',
-                        disabled: busy === 'kick',
-                        onClick: () => run('kick', { key: d.key }, '已断开该设备的连接'),
-                      },
-                      '断开',
-                    ),
-                  ),
-                ),
-              ),
-        ),
       ),
 
-      // ═══ 右列 ═══
+      // ── 右：日志 + 高级 ──
       div(
         'dshrl-col',
-
-        // 扫码
-        h(
-          Card,
-          { title: '扫码连接', hint: '手机相机直接扫' },
-          link && qr
-            ? div(
-                null,
-                div(
-                  'dshrl-qr',
-                  h(
-                    'svg',
-                    { viewBox: `0 0 ${qrCount} ${qrCount}`, shapeRendering: 'crispEdges', role: 'img', 'aria-label': '配对二维码' },
-                    h('rect', { width: qrCount, height: qrCount, fill: '#fff' }),
-                    h('path', { d: qr, fill: '#000' }),
-                  ),
-                ),
-                h(
-                  'div',
-                  { className: 'dshrl-sub', style: { textAlign: 'center' } },
-                  '扫码后浏览器会自己带上配对码，一次成功。',
-                ),
-              )
-            : div('dshrl-qr-empty', '启动接入服务后，这里显示二维码'),
-        ),
-
-        // 手机怎么连
-        h(
-          Card,
-          { title: '手机怎么连' },
-          h(
-            'ol',
-            { className: 'dshrl-steps' },
-            h('li', null, '手机和电脑连同一个 WiFi（或都连同一台手机的 hotspot）。'),
-            h('li', null, '启动上面的接入服务，拿到配对码和连接串。'),
-            h(
-              'li',
-              null,
-              '在 Kxxy 里：概览 → 远程控制 → 添加电脑 → 扫码连接（扫不到就粘贴连接串，效果一样）。',
-            ),
-            h('li', null, '连上后手机就落在 DSH 的界面上，对话、会话、文件都能用。'),
-          ),
-        ),
-
-        // 外网接入
-        h(
-          Card,
-          { title: '在外网也能连', hint: tunnels.some((t) => t.ready) ? '有可用通道' : '' },
-          h(
-            'div',
-            { className: 'dshrl-sub', style: { marginBottom: '4px' } },
-            '手机不在同一个 WiFi 时，需要一条能穿出去的路。这里探测的是电脑上已经装好的工具 —— 插件只读地址，不代管进程：隧道什么时候开、什么时候关，仍然归那个工具自己，不会出现「面板关了隧道还在跑」。',
-          ),
-          tunnels.length
-            ? div('dshrl-tuns', ...tunnels.map((t) => tunnelRow(t, onCopy)))
-            : div('dshrl-empty', '暂时没有探测到可用的外网通道。'),
-          h(
-            'div',
-            { style: { marginTop: '10px', display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-            btn(
-              'dshrl-btn dshrl-btn-sm',
-              { disabled: busy === 'refreshTunnel', onClick: () => run('refreshTunnel') },
-              '重新检测',
-            ),
-            // 下载页直接给出来。面板里写「去装 Tailscale」却不给地址，
-            // 等于让人自己去搜 —— 搜到的第一屏经常是别家的同名产品。
-            ...tunnels
-              .filter((t) => !t.ready && t.installUrl)
-              .map((t) =>
-                h(
-                  'a',
-                  {
-                    key: `get-${t.kind}`,
-                    className: 'dshrl-btn dshrl-btn-sm dshrl-btn-ghost',
-                    href: t.installUrl,
-                    target: '_blank',
-                    rel: 'noopener',
-                    style: { textDecoration: 'none' },
-                  },
-                  `${t.installed ? '去登录' : '下载'} ${t.label}`,
-                ),
-              ),
-          ),
-        ),
-
-        // 事件日志
-        h(
-          Card,
+        Card(
           { title: '接入日志', hint: data?.events?.length ? `${data.events.length} 条` : '' },
           data?.events?.length
             ? div(
                 'dshrl-events',
                 ...data.events.map((ev, i) =>
-                  h(
-                    'div',
-                    { className: 'dshrl-event', key: `${ev.at}-${i}` },
+                  div(
+                    'dshrl-event',
+                    { key: `${ev.at}-${i}` },
+                    span(`dshrl-event-dot ${ev.level === 'error' ? 'is-error' : ev.level === 'warn' ? 'is-warn' : ''}`),
                     span('dshrl-event-time', clock(ev.at)),
                     span(
-                      `dshrl-event-text ${ev.level === 'error' ? 'dshrl-bad' : ev.level === 'warn' ? 'dshrl-warn' : ''}`,
+                      `dshrl-event-text ${ev.level === 'error' ? 'is-error' : ev.level === 'warn' ? 'is-warn' : ''}`,
                       ev.text,
                     ),
                   ),
@@ -608,32 +834,45 @@ export function RemoteLinkPanel({ rpcCall }) {
               )
             : div('dshrl-empty', '还没有事件。'),
           data?.events?.length
-            ? h(
+            ? div(
                 'div',
-                { style: { marginTop: '10px' } },
+                { style: { marginTop: '8px' } },
                 btn('dshrl-btn dshrl-btn-sm dshrl-btn-ghost', { disabled: busy === 'clearEvents', onClick: () => run('clearEvents') }, '清空'),
               )
             : null,
         ),
 
-        // 高级
-        h(
-          Card,
+        Card(
           { title: '高级' },
           advanced
             ? div(
                 null,
                 h(
-                  'div',
-                  { className: 'dshrl-sub', style: { marginBottom: '8px' } },
-                  '鉴权是自动的：插件向 DSH 取本进程的 launch token，连接器用它向本机换一个会话 cookie，手机侧全程看不到 token。只有自动取不到（例如 DSH 大版本改了方法）时才需要手工填一个。留空表示用自动取到的。',
+                  Row,
+                  { label: '鉴权方式' },
+                  data?.tokenSource === 'launch'
+                    ? '本机 launch token（自动）'
+                    : data?.tokenSource === 'manual'
+                      ? '手工填写'
+                      : '未取到 —— 手机会看到 401',
+                ),
+                h(Row, { label: '上游会话' }, data?.hasSession ? '已建立' : data?.hasToken ? '首次访问时自动换取' : '不可用'),
+                h(Row, { label: 'cloudflared' }, cf.installed ? cf.version || '已安装' : '未安装'),
+                h(Row, { label: '插件版本' }, data?.version || '—'),
+                h(Row, { label: '运行环境' }, data?.node || '—'),
+
+                div(
+                  'dshrl-entry-note',
+                  { style: { marginTop: '10px' } },
+                  '鉴权是自动的：插件向 DSH 取本进程的 launch token，连接器用它换一个会话 cookie，手机侧全程看不到 token。只有自动取不到时才需要手工填。',
                 ),
                 div(
                   'dshrl-field',
+                  { style: { marginTop: '7px' } },
                   h('input', {
                     className: 'dshrl-input',
                     value: tokenDraft,
-                    placeholder: data?.tokenSource === 'manual' ? '已手工指定（留空表示改回自动）' : '自动获取中，通常不需要填',
+                    placeholder: data?.tokenSource === 'manual' ? '已手工指定（留空改回自动）' : '自动获取中，通常不需要填',
                     onChange: (e) => setTokenDraft(e.target.value),
                   }),
                   btn(
@@ -648,25 +887,26 @@ export function RemoteLinkPanel({ rpcCall }) {
                     '保存',
                   ),
                 ),
-                h(
-                  'div',
-                  { className: 'dshrl-rows', style: { marginTop: '10px' } },
-                  h(
-                    Row,
-                    { label: '鉴权方式' },
-                    data?.tokenSource === 'launch'
-                      ? '本机 launch token（自动）'
-                      : data?.tokenSource === 'manual'
-                        ? '手工填写'
-                        : '未取到 —— 手机会看到 401',
+                div(
+                  'dshrl-field',
+                  { style: { marginTop: '7px' } },
+                  h('input', {
+                    className: 'dshrl-input',
+                    value: cfDraft,
+                    placeholder: cf.path || 'cloudflared 路径（留空自动探测）',
+                    onChange: (e) => setCfDraft(e.target.value),
+                  }),
+                  btn(
+                    'dshrl-btn dshrl-btn-sm',
+                    {
+                      disabled: busy === 'setCloudflaredPath',
+                      onClick: () => {
+                        run('setCloudflaredPath', { path: cfDraft }, '路径已保存')
+                        setCfDraft('')
+                      },
+                    },
+                    '保存',
                   ),
-                  h(
-                    Row,
-                    { label: '上游会话' },
-                    data?.hasSession ? '已建立' : data?.hasToken ? '首次访问时自动换取' : '不可用',
-                  ),
-                  h(Row, { label: '插件版本' }, data?.version || '—'),
-                  h(Row, { label: '运行环境' }, data?.node || '—'),
                 ),
               )
             : btn('dshrl-btn dshrl-btn-sm', { onClick: () => setAdvanced(true) }, '展开'),
