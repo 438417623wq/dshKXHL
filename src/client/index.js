@@ -31,6 +31,7 @@ import * as React from 'react'
 
 import { qrPath, qrSize } from './qr.js'
 import { installStyles } from './styles.js'
+import { installPhonePicker } from './phone-picker.js'
 
 const h = React.createElement
 
@@ -422,7 +423,7 @@ export function RemoteLinkPanel({ rpcCall }) {
   const cf = net.cloudflared || { installed: false, version: '', path: '' }
 
   const lanLink = running ? lanNet.link : ''
-  const pubLink = pub.link || ''
+  const pubLink = running && pub.state !== 'starting' ? pub.link || '' : ''
   const tunnelState = pub.state || 'idle'
 
   const lanQr = React.useMemo(() => (lanLink ? { d: qrPath(lanLink), n: qrSize(lanLink) } : null), [lanLink])
@@ -430,19 +431,19 @@ export function RemoteLinkPanel({ rpcCall }) {
 
   const statusText = loading ? '读取中' : running ? (upstreamOk === false ? '上游未就绪' : '运行中') : '已停止'
   const statusClass = loading ? 'is-off' : running ? (upstreamOk === false ? 'is-err' : 'is-on') : 'is-off'
-  const publicPill = loading ? '公网状态读取中' : pubLink ? '公网已开启' : '仅局域网'
+  const publicPill = loading ? '公网状态读取中' : tunnelState === 'starting' ? '公网连接中' : pubLink ? '公网已配置' : '仅局域网'
 
   const heroTitle = loading
     ? '正在读取接入状态…'
     : running
       ? pubLink
-        ? '手机可以连进来了'
+        ? '接入服务运行中'
         : '局域网已就绪'
       : '接入服务未启动'
   const heroDesc = loading
     ? '正在向本机接入服务查询状态，稍等一下。'
     : running
-      ? `局域网 ${lanNet.host || '—'}:${data?.port ?? ''}${pubLink ? ` · 公网 ${hostOf(pubLink)}` : ' · 公网未开启'}`
+      ? `局域网 ${lanNet.host || '—'}:${data?.port ?? ''}${pubLink ? ` · 公网 ${hostOf(pubLink)}` : tunnelState==='starting' ? ' · 公网连接中' : ' · 公网未开启'}`
       : '启动后手机会从下面两个入口之一进来；DSH 本体仍然只监听本机回环。'
 
   const addresses = lanNet.addresses ?? []
@@ -625,27 +626,27 @@ export function RemoteLinkPanel({ rpcCall }) {
       Card(
         {
           title: '公网 · 跨网络',
-          hint: pubLink ? hostOf(pubLink) : cf.installed ? 'cloudflared 已就绪' : '需要 cloudflared',
+          hint: pubLink ? hostOf(pubLink) : cf.installed ? 'cloudflared 已安装' : '需要 cloudflared',
         },
         div(
           'dshrl-entry',
           h(QrBox, {
             qr: pubQr,
-            placeholder: tunnelState === 'starting' ? '正在申请域名…' : '未开启公网',
+            placeholder: tunnelState === 'starting' ? '等待连接…' : '未开启公网',
           }),
           div(
             'dshrl-entry-body',
             div(
               'dshrl-entry-line',
               tunnelState === 'starting'
-                ? span('dshrl-entry-state', h('span', { className: 'dshrl-spin' }), '正在申请临时域名')
+                ? span('dshrl-entry-state', h('span', { className: 'dshrl-spin' }), pub.registering ? '等待 Cloudflare 注册连接' : '正在申请临时域名')
                 : span(
                     `dshrl-entry-state ${pubLink ? 'is-on' : ''} ${pub.error ? 'is-err' : ''}`,
                     span(`dshrl-dot ${pubLink ? 'is-on' : ''}`),
                     pubLink
                       ? pub.mode === 'manual'
                         ? '固定域名已配置'
-                        : '隧道已连接'
+                        : '隧道已注册'
                       : pub.error
                         ? '隧道没有起来'
                         : '未开启',
@@ -654,7 +655,7 @@ export function RemoteLinkPanel({ rpcCall }) {
             h(LinkBar, {
               text: pubLink,
               onCopy,
-              placeholder: tunnelState === 'starting' ? 'Cloudflare 正在分配地址…' : '开启隧道后生成',
+              placeholder: tunnelState === 'starting' ? '连接注册成功后显示地址…' : '开启隧道后生成',
             }),
             div(
               'dshrl-entry-actions',
@@ -677,8 +678,10 @@ export function RemoteLinkPanel({ rpcCall }) {
                         },
                         busy === 'startTunnel' ? '申请中…' : '开启公网隧道',
                       ),
+              pubLink && pub.mode === 'tunnel' && btn('dshrl-btn dshrl-btn-sm', {disabled:!!busy, onClick:()=>run('checkTunnel')},busy==='checkTunnel'?'检查中…':'检查公网'),
               btn('dshrl-btn dshrl-btn-sm dshrl-btn-ghost', { onClick: () => setManualOpen((v) => !v) }, manualOpen ? '收起' : '用固定域名'),
             ),
+            pubLink && pub.mode==='tunnel' && div(pub.diagnostic && !pub.diagnostic.includes('（未登录，401）') ? 'dshrl-entry-note dshrl-bad' : 'dshrl-entry-note',pub.diagnostic || '请重扫当前二维码，旧临时地址不再有效。「检查公网」只测试本机到临时域名，不发送配对码。'),
             pub.error ? div('dshrl-entry-note dshrl-bad', pub.error) : null,
             manualOpen
               ? div(
@@ -935,6 +938,7 @@ export const inject = ['slots', 'connection']
  * @param {import('@deepseek-ai/cordis').Context} ctx
  */
 export function apply(ctx) {
+  installPhonePicker(ctx, React)
   ctx.effect(() => installStyles(), 'dsh-remote-link: 注入样式')
 
   const rpcCall = async (method, payload, signal) => {
